@@ -100,6 +100,36 @@ def _estimate_row(row, G: tl.constexpr, stride):
     return (row // G) % stride == 0
 
 
+@triton.jit
+def _residual_gram_bound(gram, h, anchor, w, alpha, qn, n_anchor, omit_pos, H: tl.constexpr):
+    # Normalize by a power of two so the pair products stay in FP32 range.
+    weight = tl.where(omit_pos, w, 0.0)
+    exponent = tl.max(weight, axis=0).to(tl.int32, bitcast=True) >> 23
+    exponent = tl.minimum(tl.maximum(exponent, 1), 253)
+    scale = (exponent << 23).to(tl.float32, bitcast=True)
+    inv_scale = ((254 - exponent) << 23).to(tl.float32, bitcast=True)
+    x = weight * inv_scale
+    y = x * alpha
+
+    flat = tl.reshape(gram, [H * H])
+    cross_indices = anchor[:, None] * H + h[None, :]
+    anchor_indices = anchor[:, None] * H + anchor[None, :]
+    cross = tl.reshape(tl.gather(flat, tl.reshape(cross_indices, [H * H]), axis=0), [H, H])
+    both = tl.reshape(tl.gather(flat, tl.reshape(anchor_indices, [H * H]), axis=0), [H, H])
+    left = gram * x[:, None] - cross * y[:, None]
+    right = both * y[:, None] - tl.trans(cross) * x[:, None]
+    residual = left * x[None, :] + right * y[None, :]
+
+    # Cauchy-Schwarz bounds the magnitude of the four terms even if they cancel.
+    mass = x * qn + y * tl.sqrt(n_anchor)
+    err = (2.0**-14 * mass[:, None]) * mass[None, :] + 2.0**-100
+    upper = tl.maximum(residual, 0.0) + err
+    joint = tl.sqrt(tl.sum(tl.sum(upper, axis=1), axis=0))
+    diagonal = tl.sum(tl.where(h[:, None] == h[None, :], upper, 0.0), axis=1)
+    separate = tl.sum(tl.sqrt(diagonal), axis=0)
+    return tl.minimum(joint, separate) * scale
+
+
 @triton.jit(do_not_specialize=["estimate", "gated", "stride", "target_flag", "skip_est", "write_plan"])
 def _plan_kernel(
     Q,  # [num_q, H, 128] fp8 or bf16
@@ -135,12 +165,17 @@ def _plan_kernel(
     BF16: tl.constexpr,  # bf16 operands: the aggregate as two bf16 rows (scale 1)
     LAYOUT: tl.constexpr,  # the operand's layout (_operand_row)
     HOIST_K: tl.constexpr,  # hoist shared k_samples/cols outside persistent row loop (big win on BF16)
+    FULL_PLAN: tl.constexpr,
 ):
     if gated != 0:
         if tl.load(FLAG) != target_flag:
             return
     d = tl.arange(0, 128)
-    s = tl.arange(0, S)
+    if FULL_PLAN and not BF16:
+        # Activation only guides head choice in the full planner.
+        s = tl.arange(0, S // 4) * 4
+    else:
+        s = tl.arange(0, S)
     n_progs = tl.num_programs(0).to(tl.int64)
     pid_start = tl.program_id(0).to(tl.int64)
     if HOIST_K:
@@ -167,9 +202,10 @@ def _plan_kernel(
             else:
                 h = tl.arange(0, H)
                 q8 = tl.load(Q + row * H * 128 + h[:, None] * 128 + d[None, :])
-                q = q8.to(tl.float32)
                 w = tl.load(W + row * H + h)
-                qn = tl.sqrt(tl.sum(q * q, axis=1))
+                if not FULL_PLAN:
+                    q = q8.to(tl.float32)
+                    qn = tl.sqrt(tl.sum(q * q, axis=1))
 
                 # Activation rate of each head on the in-window samples.
                 if HOIST_K:
@@ -185,6 +221,9 @@ def _plan_kernel(
                 n_in = tl.sum(inwin.to(tl.float32), axis=0)
                 p = tl.sum((act & inwin[None, :]).to(tl.float32), axis=1) / tl.maximum(n_in, 1.0)
                 p = tl.where(n_in > 0, p, 0.5)
+                if FULL_PLAN:
+                    q = q8.to(tl.float32)
+                    qn = tl.sqrt(tl.sum(q * q, axis=1))
 
                 # Retained heads: every positive head first (by w |q|), then negative ones by |w| |q| min(p, 1 - p);
                 # a head's slot is its rank.
@@ -216,21 +255,22 @@ def _plan_kernel(
                     n_anchor = tl.sum((qn * qn)[None, :] * onehot, axis=1)
                     alpha = tl.where(omit_pos, tl.maximum(g_anchor, 0.0) / tl.maximum(n_anchor, 1e-30), 0.0)
                     wt += tl.sum(onehot * (w * alpha)[:, None], axis=0)
-                    # On BF16, qb is already bf16 so in-register Tensor Core gather avoids scattered global loads with no
-                    # extra SMEM tile; on FP8, keep the direct load so FP8 occupancy stays maximal when omit_pos == 0.
-                    if BF16:
-                        q_anchor = tl.dot(onehot.to(tl.bfloat16), qb)
+                    if FULL_PLAN and not BF16:
+                        e = _residual_gram_bound(gram, h, anchor, w, alpha, qn, n_anchor, omit_pos, H)
                     else:
-                        q_anchor = tl.load(Q + row * H * 128 + anchor[:, None] * 128 + d[None, :]).to(tl.float32)
-                    v = tl.where(omit_pos[:, None], w[:, None] * (q - alpha[:, None] * q_anchor), 0.0)
-                    vn = tl.sqrt(tl.sum(v * v, axis=1))
-                    e_sep = tl.sum(vn, axis=0)
-                    v0 = v.to(tl.bfloat16)
-                    v1 = (v - v0.to(tl.float32)).to(tl.bfloat16)
-                    gv01 = tl.dot(v0, tl.trans(v1))
-                    gv = tl.dot(v0, tl.trans(v0)) + (gv01 + tl.trans(gv01))
-                    e_joint = tl.sqrt(tl.sum(tl.sum(tl.maximum(gv, 0.0), axis=1), axis=0) + 2.0**-12 * e_sep * e_sep)
-                    e = tl.minimum(e_sep, e_joint)
+                        if BF16:
+                            q_anchor = tl.dot(onehot.to(tl.bfloat16), qb)
+                        else:
+                            q_anchor = tl.load(Q + row * H * 128 + anchor[:, None] * 128 + d[None, :]).to(tl.float32)
+                        v = tl.where(omit_pos[:, None], w[:, None] * (q - alpha[:, None] * q_anchor), 0.0)
+                        vn = tl.sqrt(tl.sum(v * v, axis=1))
+                        e_sep = tl.sum(vn, axis=0)
+                        v0 = v.to(tl.bfloat16)
+                        v1 = (v - v0.to(tl.float32)).to(tl.bfloat16)
+                        gv01 = tl.dot(v0, tl.trans(v1))
+                        gv = tl.dot(v0, tl.trans(v0)) + (gv01 + tl.trans(gv01))
+                        e_joint = tl.sqrt(tl.sum(tl.sum(tl.maximum(gv, 0.0), axis=1), axis=0) + 2.0**-12 * e_sep * e_sep)
+                        e = tl.minimum(e_sep, e_joint)
 
                 # The negative aggregate as two rows of the operand type: the high part and its rounding error, over
                 # power-of-two scales for FP8 (scale 1 for BF16, whose range is FP32's).
@@ -279,7 +319,7 @@ def _plan_kernel(
                     allow = (e + quant) * (1.0 + 2.0**-20) + rounding * mass
                 allow = tl.where(allow < float("inf"), allow, float("inf"))
 
-                if est_row:
+                if not FULL_PLAN and est_row:
                     if not HOIST_K:
                         k8 = tl.load(KS + s[:, None] * 128 + d[None, :])
                     dots = tl.dot(q8, tl.trans(k8))  # [H, S]
@@ -433,7 +473,7 @@ class _Plan:
             num_q, self.padded, total_pids, SCREEN_ROUNDING + _PLAN_ROUNDING, int(estimate), int(flag is not None),
             estimate_stride(num_q), target_flag, int(skip_est), int(write_plan),
             H=q.shape[1], R=c - 2, S=_PLAN_SAMPLES, G=EST_GROUP, BF16=self.bf16,
-            LAYOUT=self.layout, HOIST_K=hoist_k, num_warps=4, num_stages=1,
+            LAYOUT=self.layout, HOIST_K=hoist_k, FULL_PLAN=not estimate, num_warps=4, num_stages=1,
         )
 
     def scales_or(self, kv: torch.Tensor) -> torch.Tensor:

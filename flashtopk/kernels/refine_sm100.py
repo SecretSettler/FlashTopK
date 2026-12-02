@@ -469,13 +469,16 @@ class RefineSm100:
                 s = t % nt
                 cute.arch.mbarrier_wait(empty_tile + s, (t // nt) % 2 ^ 1)
                 keys = (i0, i1, i2, i3)
+                if cutlass.const_expr(self.is16 and not self.bf16):
+                    self._copy_key_quads(t, total, lane, keys, kv_base, smem_base + s * tile_bytes)
                 for j in cutlass.range_constexpr(4):
                     slot = j * 32 + lane
                     if t * BLOCK_KV + slot < total:
-                        src = kv_base + cutlass.Int64(keys[j]) * self.row_bytes
-                        dst = smem_base + s * tile_bytes
-                        for chunk in cutlass.range_constexpr(self.row_bytes // 16):
-                            cp_async_16(dst + _swizzled(slot, chunk), src + chunk * 16)
+                        if cutlass.const_expr(not self.is16 or self.bf16):
+                            src = kv_base + cutlass.Int64(keys[j]) * self.row_bytes
+                            dst = smem_base + s * tile_bytes
+                            for chunk in cutlass.range_constexpr(self.row_bytes // 16):
+                                cp_async_16(dst + _swizzled(slot, chunk), src + chunk * 16)
                         sMetaIdx[(s, slot)] = keys[j]
                         cp_async_4(scale_smem + (s * BLOCK_KV + slot) * 4, scale_base + cutlass.Int64(keys[j]) * 4)
                 cute.arch.cp_async_commit_group()
@@ -486,6 +489,22 @@ class RefineSm100:
                     cute.arch.mbarrier_arrive(full_tile + s)
                 if t + nt < tiles:
                     i0, i1, i2, i3 = self._locate(t + nt, lane, nb, kv_start, total, mask_base_0, mask_base_1, sPrefix)
+
+    @cute.jit
+    def _copy_key_quads(self, tile, total, lane, keys, kv_base, dst):
+        # Pair slots that differ in bit 2 within each eight-lane transaction.
+        # The shared swizzle then maps their four chunks to disjoint banks.
+        key_in_group = lane // 8 + (lane // 4 % 2) * 4
+        chunk = lane % 4
+        for j in cutlass.range_constexpr(4):
+            for group in cutlass.range_constexpr(4):
+                source_lane = group * 8 + key_in_group
+                slot = j * 32 + source_lane
+                key_idx = cute.arch.shuffle_sync(keys[j], source_lane)
+                if tile * BLOCK_KV + slot < total:
+                    src = kv_base + cutlass.Int64(key_idx) * self.row_bytes
+                    cp_async_16(dst + _swizzled(slot, chunk), src + chunk * 16)
+                    cp_async_16(dst + _swizzled(slot, chunk + 4), src + (chunk + 4) * 16)
 
     @cute.jit
     def _bit_in_mask(self, w, r):
