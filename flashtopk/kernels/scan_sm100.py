@@ -979,7 +979,6 @@ class ScanSm100:
                 val_rows[g] = val_addr + cutlass.Int64(row) * val_stride * cutlass.Int64(4)
                 idx_rows[g] = idx_addr + cutlass.Int64(row) * idx_stride * cutlass.Int64(4)
 
-        masks = cute.make_rmem_tensor(cute.make_layout(8), cutlass.Uint32)
         for t in cutlass.range(num_tiles_256, unroll=1):
             blk_0 = kv_start + t * split_kv
             key_base_0 = blk_0 + lane * 4
@@ -1031,19 +1030,17 @@ class ScanSm100:
                     scores_0 = group_scores_0[g]
                     scores_1 = group_scores_1[g]
                     gate = gates[g]
-                    if interior & (win_len[g] > 0):
-                        for v in cutlass.range_constexpr(4):
-                            masks[2 * v] = cutlass.Uint32(cute.arch.vote_ballot_sync(scores_0[v] > gate))
-                            masks[2 * v + 1] = cutlass.Uint32(cute.arch.vote_ballot_sync(scores_1[v] > gate))
-                    else:
-                        for v in cutlass.range_constexpr(4):
-                            in_0 = cutlass.Uint32(key_base_0 + v - win_start[g]) < cutlass.Uint32(win_len[g])
-                            in_1 = cutlass.Uint32(key_base_1 + v - win_start[g]) < cutlass.Uint32(win_len[g])
-                            masks[2 * v] = cutlass.Uint32(cute.arch.vote_ballot_sync((scores_0[v] > gate) & in_0))
-                            masks[2 * v + 1] = cutlass.Uint32(cute.arch.vote_ballot_sync((scores_1[v] > gate) & in_1))
+                    masks = []
                     total = Int32(0)
-                    for v in cutlass.range_constexpr(8):
-                        total += Int32(cute.arch.popc(masks[v]))
+                    for v in cutlass.range_constexpr(4):
+                        in_0 = interior | (cutlass.Uint32(key_base_0 + v - win_start[g]) < cutlass.Uint32(win_len[g]))
+                        in_1 = interior | (cutlass.Uint32(key_base_1 + v - win_start[g]) < cutlass.Uint32(win_len[g]))
+                        sel_0 = (scores_0[v] > gate) & in_0
+                        sel_1 = (scores_1[v] > gate) & in_1
+                        mask_0 = cutlass.Uint32(cute.arch.vote_ballot_sync(sel_0))
+                        mask_1 = cutlass.Uint32(cute.arch.vote_ballot_sync(sel_1))
+                        masks.append((mask_0, mask_1))
+                        total = total + Int32(cute.arch.popc(mask_0)) + Int32(cute.arch.popc(mask_1))
                     if total > 0:
                         base = Int32(0)
                         if cutlass.const_expr(self.single_split):
@@ -1061,7 +1058,7 @@ class ScanSm100:
                         pos = base
                         if total >= Int32(8):
                             for v in cutlass.range_constexpr(4):
-                                mask_0, mask_1 = masks[2 * v], masks[2 * v + 1]
+                                mask_0, mask_1 = masks[v]
                                 sel_0 = (mask_0 >> cutlass.Uint32(lane)) & cutlass.Uint32(1) != cutlass.Uint32(0)
                                 sel_1 = (mask_1 >> cutlass.Uint32(lane)) & cutlass.Uint32(1) != cutlass.Uint32(0)
                                 slot_0 = pos + Int32(cute.arch.popc(mask_0 & lane_mask))
@@ -1078,7 +1075,7 @@ class ScanSm100:
                                 store_global_b32_if(ok_1, idx_rows[g] + off_1, key_base_1 + v)
                         else:
                             for v in cutlass.range_constexpr(4):
-                                mask_0, mask_1 = masks[2 * v], masks[2 * v + 1]
+                                mask_0, mask_1 = masks[v]
                                 if mask_0 != cutlass.Uint32(0):
                                     sel_0 = (mask_0 >> cutlass.Uint32(lane)) & cutlass.Uint32(1) != cutlass.Uint32(0)
                                     slot_0 = pos + Int32(cute.arch.popc(mask_0 & lane_mask))
