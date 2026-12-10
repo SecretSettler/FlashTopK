@@ -353,6 +353,12 @@ def _plan_sample_cols(nk: int, device_index: int) -> Tuple[torch.Tensor, torch.T
     return cols.to(torch.int32), cols
 
 
+def _plan_layout_cols(layout: int, bf16: bool, cols: int) -> Tuple[bool, int, int]:
+    """Return ``(has_lin, q_rows_per_q, w_cols)`` for layout 1 (SM100) or 2 (SM90)."""
+    has_lin = layout == 1 and not (bf16 and cols == PRUNE_COLS_24)
+    return has_lin, (cols + 2 if has_lin else cols), (cols + 4 if has_lin else cols)
+
+
 class _Plan:
     """Buffers and sample keys of one call's pruning plan (supports optional 3-way 16/24-col adaptive on SM100)."""
 
@@ -399,14 +405,14 @@ class _Plan:
         self.args = (q, weights, ks, ke, origin, inv_delta, th_bucket)
 
     def _has_lin(self, cols: int) -> bool:
-        return self.layout == 1 and not (self.bf16 and cols == PRUNE_COLS_24)
+        return _plan_layout_cols(self.layout, self.bf16, cols)[0]
 
     def _q_rows_per_q(self, cols: int) -> int:
-        return (cols + 2) if self._has_lin(cols) else cols
+        return _plan_layout_cols(self.layout, self.bf16, cols)[1]
 
     def _w_cols(self, cols: int) -> int:
         # SM100 linear-term layouts append lin_scale_hi/lo and pad to multiple of 4 (20 for 16-col, 28 for FP8 24-col).
-        return (cols + 4) if self._has_lin(cols) else cols
+        return _plan_layout_cols(self.layout, self.bf16, cols)[2]
 
     def rows(self, num_q: int, estimate: bool, flag: Optional[torch.Tensor], *,
              cols: Optional[int] = None, target_flag: int = 1, skip_est: bool = True, write_plan: bool = True) -> None:
@@ -549,6 +555,30 @@ def adaptive_threshold(device_index: int, bf16: bool, seq_len_kv: int, cols: int
     p * 128K / L + c + b * U = 1."""
     p, c, b = prune_costs(device_index, bf16, cols)
     return min(max((1.0 - p * 131072 / seq_len_kv - c) / b, 0.0), 1.0)
+
+
+def pruning_workspace_bytes(num_q: int, seq_len_kv: int, dtype: torch.dtype, arch_major: int, *,
+                            three_way: bool = False) -> int:
+    """Peak transient bytes of one call's pruning plan (_Plan) and survivor bitmask (prune_mask)."""
+    if num_q <= 0 or seq_len_kv <= 0:
+        return 0
+    bf16 = dtype == torch.bfloat16
+    elem_bytes = 2 if bf16 else 1
+    alloc_cols = PRUNE_COLS_24 if three_way else PRUNE_COLUMNS
+    _, alloc_q_per_row, alloc_w_cols = _plan_layout_cols(2 if arch_major == 9 else 1, bf16, alloc_cols)
+    padded = ((num_q + 15) // 16) * 16
+    est_rows = estimate_rows(num_q)
+    knsc_elems = ((seq_len_kv + 3) // 4) * 4
+    plan_bytes = (
+        padded * alloc_q_per_row * 128 * elem_bytes
+        + num_q * alloc_w_cols * 4
+        + num_q * 4
+        + (2 if three_way else 1) * est_rows * EST_WORDS * 4
+        + _PLAN_SAMPLES * (128 * elem_bytes + 8)
+        + knsc_elems * 4
+    )
+    m0, m1, m2 = launch.mask_shape(num_q, seq_len_kv)
+    return plan_bytes + m0 * m1 * m2 * 4
 
 
 def adaptive_estimate(q, weights, kv, kv_scales, ks, ke, origin, inv_delta, th_bucket, flag, scan_ks, prune_ks,
