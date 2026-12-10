@@ -21,4 +21,4 @@ from .topk import (
 
 __all__ = ["DEFAULT_CHUNK_SIZE", "Info", "Selector", "ops", "select", "supported", "will_prune",
            "windows_from_cu_seqlens", "workspace_bytes"]
-__version__ = "0.1.0"
+__version__ = "0.1.1"
